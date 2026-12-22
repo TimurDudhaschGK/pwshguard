@@ -28,6 +28,16 @@ Describe 'PwshGuardFailOpenScript' {
         Get-PwshGuardFinding -Rule PwshGuardFailOpenScript -Code "Remove-Item a -ErrorAction SilentlyContinue`nGet-Item b" | Should -HaveCount 1
         Get-PwshGuardFinding -Rule PwshGuardFailOpenScript -Code "Remove-Item a -ErrorAction SilentlyContinue`n& `$block" | Should -HaveCount 1
     }
+    It 'judges a function by its contents when <Declared> is called as <Called>' -ForEach @(
+        @{ Declared = 'Get-It'; Called = 'Get-It' }
+        @{ Declared = 'script:Get-It'; Called = 'Get-It' }
+        @{ Declared = 'global:Get-It'; Called = 'Get-It' }
+        @{ Declared = 'script:Get-It'; Called = 'script:Get-It' }
+        @{ Declared = 'Get-It'; Called = 'script:Get-It' }
+    ) {
+        Get-PwshGuardFinding -Rule PwshGuardFailOpenScript -Code "function $Declared { Get-Item a -ErrorAction Stop }`n$Called" | Should -BeNullOrEmpty
+        Get-PwshGuardFinding -Rule PwshGuardFailOpenScript -Code "function $Declared { Get-Item a }`n$Called" | Should -HaveCount 1
+    }
     It 'ignores a script that runs only native commands' {
         Get-PwshGuardFinding -Rule PwshGuardFailOpenScript -Code "git fetch origin`nif (`$LASTEXITCODE) { exit 1 }`ntofu fmt -check" | Should -BeNullOrEmpty
     }
@@ -158,6 +168,18 @@ Describe 'PwshGuardUncheckedNativeCommand' {
         $code = "function build { Get-Item . }`nbuild`nGet-ChildItem | select Name | foreach { `$_ }`nDescribe 'x' { It 'y' { 1 | Should -Be 1 } }`nWrite-Host done"
         Get-PwshGuardFinding -Rule PwshGuardUncheckedNativeCommand -Code $code | Should -BeNullOrEmpty
     }
+    It 'ignores a call of a function declared as <_>:Name' -ForEach 'script', 'global', 'local', 'private' {
+        Get-PwshGuardFinding -Rule PwshGuardUncheckedNativeCommand -Code "function ${_}:Check { 'ok' }`nCheck`nWrite-Host done" | Should -BeNullOrEmpty
+    }
+    It 'ignores a call that carries the scope prefix itself' {
+        Get-PwshGuardFinding -Rule PwshGuardUncheckedNativeCommand -Code "function script:Check { 'ok' }`nscript:Check`nWrite-Host done" | Should -BeNullOrEmpty
+        Get-PwshGuardFinding -Rule PwshGuardUncheckedNativeCommand -Code "function Check { 'ok' }`nscript:Check`nWrite-Host done" | Should -BeNullOrEmpty
+    }
+    It 'flags a native call next to a function declared with a scope prefix' {
+        $finding = Get-PwshGuardFinding -Rule PwshGuardUncheckedNativeCommand -Code "function script:Check { 'ok' }`nCheck`nmytool push`nWrite-Host done"
+        $finding | Should -HaveCount 1
+        $finding.Extent.Text | Should -Be 'mytool push'
+    }
     It 'flags a name that is an alias on Windows only' {
         Get-PwshGuardFinding -Rule PwshGuardUncheckedNativeCommand -Code "rm -rf build`nWrite-Host done" | Should -HaveCount 1
     }
@@ -214,6 +236,28 @@ Describe 'PwshGuardUncheckedNativeCommand' {
     }
     It 'flags a function whose caller ignores the exit code' {
         Get-PwshGuardFinding -Rule PwshGuardUncheckedNativeCommand -Code "function Publish { git push }`nPublish`nWrite-Host done" | Should -HaveCount 1
+    }
+    It 'accepts a wrapper or a checked caller when <Declared> is called as <Called>' -ForEach @(
+        @{ Declared = 'script:Invoke-It'; Called = 'Invoke-It' }
+        @{ Declared = 'global:Invoke-It'; Called = 'Invoke-It' }
+        @{ Declared = 'script:Invoke-It'; Called = 'script:Invoke-It' }
+        @{ Declared = 'Invoke-It'; Called = 'script:Invoke-It' }
+    ) {
+        Get-PwshGuardFinding -Rule PwshGuardUncheckedNativeCommand -Code "function $Declared([scriptblock]`$c) { & `$c; if (`$LASTEXITCODE) { throw 'x' } }`n$Called { git fetch }" | Should -BeNullOrEmpty
+        Get-PwshGuardFinding -Rule PwshGuardUncheckedNativeCommand -Code "function $Declared { git push }`n$Called`nif (`$LASTEXITCODE) { throw 'x' }" | Should -BeNullOrEmpty
+        Get-PwshGuardFinding -Rule PwshGuardUncheckedNativeCommand -Code "function $Declared { git push; return `$LASTEXITCODE }`nif (($Called) -ne 0) { throw 'x' }" | Should -BeNullOrEmpty
+    }
+    It 'flags an ignored exit code when <Declared> is called as <Called>' -ForEach @(
+        @{ Declared = 'script:Invoke-It'; Called = 'Invoke-It' }
+        @{ Declared = 'global:Invoke-It'; Called = 'Invoke-It' }
+        @{ Declared = 'script:Invoke-It'; Called = 'script:Invoke-It' }
+        @{ Declared = 'Invoke-It'; Called = 'script:Invoke-It' }
+    ) {
+        Get-PwshGuardFinding -Rule PwshGuardUncheckedNativeCommand -Code "function $Declared([scriptblock]`$c) { & `$c }`n$Called { git fetch }" | Should -HaveCount 1
+        Get-PwshGuardFinding -Rule PwshGuardUncheckedNativeCommand -Code "function $Declared { git push }`n$Called`nWrite-Host done" | Should -HaveCount 1
+        Get-PwshGuardFinding -Rule PwshGuardUncheckedNativeCommand -Code "function $Declared { git push; return `$LASTEXITCODE }`n$Called`nWrite-Host done" | Should -HaveCount 1
+        # The check tests the function called just before it, not git push.
+        Get-PwshGuardFinding -Rule PwshGuardUncheckedNativeCommand -Code "function $Declared { Get-Item . }`ngit push`nforeach (`$i in 1) { $Called; if (`$LASTEXITCODE) { throw 'x' } }" | Should -HaveCount 1
     }
     It 'accepts $PSNativeCommandUseErrorActionPreference set before the call' {
         Get-PwshGuardFinding -Rule PwshGuardUncheckedNativeCommand -Code "`$PSNativeCommandUseErrorActionPreference = `$true`ngit push" | Should -BeNullOrEmpty

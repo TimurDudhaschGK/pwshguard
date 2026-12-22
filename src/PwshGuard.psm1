@@ -70,6 +70,13 @@ function Get-PwshGuardCommandName {
     ($name -replace '\.exe$', '').ToLowerInvariant()
 }
 
+# The name of a function without its scope prefix: function script:Check is called as Check or as
+# script:Check, so the declaration and the call are compared without it.
+function Get-PwshGuardFunctionName {
+    param([string]$Name)
+    $Name -replace '^(global|script|local|private):', ''
+}
+
 # True when $Ast is something an attacker-influenced value can flow through: anything but
 # a constant string or number.
 function Test-PwshGuardNonConstant {
@@ -421,9 +428,9 @@ function Measure-PwshGuardFailOpenScript {
     # preference would not change any of them. Native commands ignore -ErrorAction (see
     # PwshGuardUncheckedNativeCommand), and the file's own functions are judged by their contents.
     $functions = @{}
-    foreach ($f in Find-PwshGuardAst $ScriptBlockAst { $args[0] -is [FunctionDefinitionAst] }) { $functions[$f.Name] = $f }
+    foreach ($f in Find-PwshGuardAst $ScriptBlockAst { $args[0] -is [FunctionDefinitionAst] }) { $functions[(Get-PwshGuardFunctionName $f.Name)] = $f }
     $cmdlets = @(Find-PwshGuardAst $ScriptBlockAst { $args[0] -is [CommandAst] } | Where-Object {
-            $name = $_.GetCommandName()
+            $name = Get-PwshGuardFunctionName $_.GetCommandName()
             # & $tool or & $block: no name to judge by, so it cannot count as an explicit cmdlet call.
             -not $name -or (-not (Test-PwshGuardNativeCommand $_ $functions $ScriptBlockAst) -and -not $functions.ContainsKey($name))
         })
@@ -495,7 +502,7 @@ function Measure-PwshGuardUncheckedNativeCommand {
         $firstOther = if ($After -lt 0) {
             $Statement.FindAll({
                     $args[0] -is [CommandAst] -and ((Test-PwshGuardNativeCommand $args[0] $functions $ScriptBlockAst) -or
-                        ($args[0].GetCommandName() -and $functions.ContainsKey($args[0].GetCommandName())))
+                        $functions.ContainsKey((Get-PwshGuardFunctionName $args[0].GetCommandName())))
                 }, $true) | ForEach-Object { $_.Extent.StartOffset } | Sort-Object | Select-Object -First 1
         }
         foreach ($node in $flow) {
@@ -673,7 +680,7 @@ function Measure-PwshGuardUncheckedNativeCommand {
                 $function = (Get-PwshGuardScope $node).Parent
                 if ($next -is [ReturnStatementAst] -and $next.Pipeline -and $function -is [FunctionDefinitionAst] -and
                     ($next.Pipeline.FindAll({ $args[0] -is [VariableExpressionAst] }, $true).VariablePath.UserPath | Where-Object { $_ -in 'LASTEXITCODE', '?' })) {
-                    return @{ State = 'return'; Name = $function.Name }
+                    return @{ State = 'return'; Name = Get-PwshGuardFunctionName $function.Name }
                 }
                 # The last statement of a try body or of an if/else branch: the exit code is still
                 # current after the enclosing statement, so the check may follow that.
@@ -684,9 +691,9 @@ function Measure-PwshGuardUncheckedNativeCommand {
                 }
                 if ($last -and $parent.Parent -is [ScriptBlockAst]) {
                     $owner = $parent.Parent.Parent
-                    if ($owner -is [FunctionDefinitionAst]) { return @{ State = 'function'; Name = $owner.Name } }
+                    if ($owner -is [FunctionDefinitionAst]) { return @{ State = 'function'; Name = Get-PwshGuardFunctionName $owner.Name } }
                     if ($owner -is [ScriptBlockExpressionAst] -and $owner.Parent -is [CommandAst]) {
-                        return @{ State = 'block'; Name = $owner.Parent.GetCommandName() }
+                        return @{ State = 'block'; Name = Get-PwshGuardFunctionName $owner.Parent.GetCommandName() }
                     }
                 }
                 return @{ State = 'unchecked' }
@@ -700,7 +707,7 @@ function Measure-PwshGuardUncheckedNativeCommand {
     }
 
     $functions = @{}
-    foreach ($f in Find-PwshGuardAst $ScriptBlockAst { $args[0] -is [FunctionDefinitionAst] }) { $functions[$f.Name] = $f }
+    foreach ($f in Find-PwshGuardAst $ScriptBlockAst { $args[0] -is [FunctionDefinitionAst] }) { $functions[(Get-PwshGuardFunctionName $f.Name)] = $f }
     $allCommands = @(Find-PwshGuardAst $ScriptBlockAst { $args[0] -is [CommandAst] })
 
     $isChecked = {
@@ -719,7 +726,7 @@ function Measure-PwshGuardUncheckedNativeCommand {
                 # (if ((Invoke-Git) -ne 0)), through a variable a later statement checks
                 # ($c = Invoke-Git; if ($c) ...), or through $LASTEXITCODE, which is still set.
                 if ($Depth -ge 3) { return $false }
-                foreach ($call in @($allCommands | Where-Object { $_.GetCommandName() -eq $result.Name })) {
+                foreach ($call in @($allCommands | Where-Object { (Get-PwshGuardFunctionName $_.GetCommandName()) -eq $result.Name })) {
                     if (& $isChecked $call ($Depth + 1)) { continue }
                     $inCondition = $false
                     for ($a = $call.Parent; $a; $a = $a.Parent) {
@@ -741,7 +748,7 @@ function Measure-PwshGuardUncheckedNativeCommand {
                 # Every call of the function in this file must check the exit code. A function
                 # with no caller here is a library entry point; its callers live elsewhere.
                 if ($Depth -ge 3) { return $false }
-                $calls = @($allCommands | Where-Object { $_.GetCommandName() -eq $result.Name })
+                $calls = @($allCommands | Where-Object { (Get-PwshGuardFunctionName $_.GetCommandName()) -eq $result.Name })
                 foreach ($call in $calls) {
                     if (-not (& $isChecked $call ($Depth + 1))) { return $false }
                 }
